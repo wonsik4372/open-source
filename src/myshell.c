@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,26 +12,26 @@
 
 int getargs(char *cmd, char **argv);
 void run(int narg, char **argv);
-void handler(int signo);
+void wait_fg(pid_t *pids, int n);
+void set_signal(int signo, void (*func)(int));
+void set_child_signals(int bg);
+void tstp_handler(int signo);
 
-pid_t fgpid = 0;
+pid_t stopped[2];      /* Ctrl-Z 로 정지된 작업의 PID (파이프라인이면 최대 2개) */
+int nstopped = 0;
+volatile int got_tstp = 0;   /* Ctrl-Z(SIGTSTP) 를 받았는지 표시 */
 
 int main()
 {
     char buf[256];
     char *argv[50];
     char *argv2[50];
-    int narg, i, j, bg, p[2], status;
-    pid_t pid, pid2;
-    struct sigaction act;
+    int narg, i, j, n, bg, p[2];
+    pid_t pid, pid2, pids[2];
 
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
-
-    act.sa_handler = handler;
-    sigfillset(&(act.sa_mask));
-    act.sa_flags = 0;
-    sigaction(SIGTSTP, &act, NULL);
+    set_signal(SIGTSTP, tstp_handler);
 
     while (1) {
         while (waitpid(-1, NULL, WNOHANG) > 0)
@@ -53,8 +54,35 @@ int main()
         if (narg == 0)
             continue;
 
-        if (strcmp(argv[0], "exit") == 0)
+        if (strcmp(argv[0], "exit") == 0) {
+            for (i = 0; i < nstopped; i++)      /* 정지된 채 남은 작업 정리 */
+                kill(stopped[i], SIGKILL);
             break;
+        }
+        
+        /* cd 는 쉘 자신의 작업 디렉토리를 바꿔야 하므로 fork 하지 않고 여기서 처리 */
+        if (strcmp(argv[0], "cd") == 0) {
+            my_cd(narg, argv);
+            continue;
+        }
+
+        /* fg: Ctrl-Z 로 정지된 작업을 SIGCONT 로 다시 실행하고 기다림 */
+        if (strcmp(argv[0], "fg") == 0) {
+            if (nstopped == 0) {
+                fprintf(stderr, "fg: 정지된 작업이 없습니다\n");
+                continue;
+            }
+            n = nstopped;
+            nstopped = 0;
+            got_tstp = 0;
+            for (i = 0; i < n; i++) {
+                pids[i] = stopped[i];
+                kill(pids[i], SIGCONT);
+            }
+            printf("[%d] 다시 실행\n", pids[0]);
+            wait_fg(pids, n);
+            continue;
+        }
 
         bg = 0;
         if (strcmp(argv[narg - 1], "&") == 0) {
@@ -62,6 +90,8 @@ int main()
             argv[narg - 1] = NULL;
             narg--;
         }
+
+        got_tstp = 0;                           /* 이전에 눌렀던 Ctrl-Z 표시 지우기 */
 
         for (i = 0; i < narg; i++) {
             if (strcmp(argv[i], "|") == 0)
@@ -77,9 +107,7 @@ int main()
             pipe(p);
             pid = fork();
             if (pid == 0) {
-                signal(SIGINT, SIG_DFL);
-                signal(SIGQUIT, SIG_DFL);
-                signal(SIGTSTP, SIG_DFL);
+                set_child_signals(bg);
                 dup2(p[1], 1);
                 close(p[0]);
                 close(p[1]);
@@ -87,9 +115,7 @@ int main()
             }
             pid2 = fork();
             if (pid2 == 0) {
-                signal(SIGINT, SIG_DFL);
-                signal(SIGQUIT, SIG_DFL);
-                signal(SIGTSTP, SIG_DFL);
+                set_child_signals(bg);
                 dup2(p[0], 0);
                 close(p[0]);
                 close(p[1]);
@@ -97,29 +123,26 @@ int main()
             }
             close(p[0]);
             close(p[1]);
-            waitpid(pid, NULL, 0);
-            waitpid(pid2, NULL, 0);
+            if (bg) {                           /* 파이프라인 + & : 기다리지 않고 프롬프트로 */
+                printf("[%d] 백그라운드 실행\n", pid2);
+            } else {
+                pids[0] = pid;
+                pids[1] = pid2;
+                wait_fg(pids, 2);
+            }
             continue;
         }
 
         pid = fork();
         if (pid == 0) {
-            if (!bg) {
-                signal(SIGINT, SIG_DFL);
-                signal(SIGQUIT, SIG_DFL);
-                signal(SIGTSTP, SIG_DFL);
-            }
+            set_child_signals(bg);
             run(narg, argv);
         } else if (pid > 0) {
             if (bg) {
                 printf("[%d] 백그라운드 실행\n", pid);
             } else {
-                fgpid = pid;
-                while (waitpid(pid, &status, 0) == -1)
-                    ;
-                fgpid = 0;
-                if (!WIFEXITED(status))
-                    printf("\n");
+                pids[0] = pid;
+                wait_fg(pids, 1);
             }
         } else
             perror("fork failed");
@@ -181,11 +204,64 @@ void run(int narg, char **argv)
     exit(1);
 }
 
-void handler(int signo)
+/* Ctrl-Z(SIGTSTP) 핸들러: 받았다는 표시만 함 */
+void tstp_handler(int signo)
 {
-    if (fgpid > 0) {
-        kill(fgpid, SIGKILL);
-        printf("\n[%d] Ctrl-Z 로 종료", fgpid);
+    got_tstp = 1;
+}
+
+/* sigaction 으로 시그널 처리 방법을 설정 */
+void set_signal(int signo, void (*func)(int))
+{
+    struct sigaction act;
+
+    act.sa_handler = func;
+    sigfillset(&(act.sa_mask));
+    act.sa_flags = 0;
+    sigaction(signo, &act, NULL);
+}
+
+/* fork 직후 자식에서 호출
+ * 포그라운드: Ctrl-C/Ctrl-\/Ctrl-Z 에 종료·정지되도록 기본 동작(SIG_DFL) 복원
+ * 백그라운드: Ctrl-C/Ctrl-\/Ctrl-Z 를 모두 무시 */
+void set_child_signals(int bg)
+{
+    if (bg) {
+        set_signal(SIGINT, SIG_IGN);
+        set_signal(SIGQUIT, SIG_IGN);
+        set_signal(SIGTSTP, SIG_IGN);
+    } else {
+        set_signal(SIGINT, SIG_DFL);
+        set_signal(SIGQUIT, SIG_DFL);
+        set_signal(SIGTSTP, SIG_DFL);
+    }
+}
+
+/* 포그라운드 자식들을 기다림
+ * 자식이 끝나지 않았으면 잠깐 쉬었다가 다시 검사하면서 Ctrl-Z 를 받았는지 확인
+ * Ctrl-Z 를 받으면 끝나지 않은 자식들의 PID 를 기억해 두고
+ * 프롬프트로 돌아가며, fg 가 kill(SIGCONT) 로 다시 실행 */
+void wait_fg(pid_t *pids, int n)
+{
+    int i, j, status;
+    pid_t r;
+
+    for (i = 0; i < n; i++) {
+        while ((r = waitpid(pids[i], &status, WNOHANG)) == 0) {
+            if (got_tstp) {                         /* Ctrl-Z */
+                got_tstp = 0;
+                nstopped = 0;
+                for (j = i; j < n; j++)
+                    stopped[nstopped++] = pids[j];
+                printf("\n[%d] 정지됨 (fg 로 다시 실행)\n", stopped[0]);
+                return;
+            }
+            usleep(10000);                          /* 0.01 초 쉬고 다시 검사 */
+        }
+        if (r == -1)
+            continue;                               /* 이미 회수된 자식 */
+        if (!WIFEXITED(status))                     /* Ctrl-C, Ctrl-\ 등으로 종료 */
+            printf("\n");
     }
 }
 
